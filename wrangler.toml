@@ -1,0 +1,15 @@
+name = "dreamterms"
+main = "src/index.ts"
+compatibility_date = "2026-11-25"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "KV"
+id = "a09236282fba4a45bb6ea3ae5ea24201"
+
+# Secrets (never in this file, never in code):
+#   TWILIO_CALLER_KEY — bearer token for the verity-twilio-caller worker.
+#   Set with: wrangler secret put TWILIO_CALLER_KEY < ~/workspace/dreamnet/twilio-caller/.caller-key
+# NOTE: never add a [vars] section here — `wrangler deploy` syncs [vars] from
+# this file and DELETES remote vars not present locally (this wiped a Twilio
+# SID once). Dashboard values belong in Secrets.

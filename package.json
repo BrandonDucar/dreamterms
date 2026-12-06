@@ -1,0 +1,1 @@
+{"description":"DreamTerms — the agent that finds the terms both sides can say yes to. Two-sided negotiation with a receipted GitRiver envelope chain.","devDependencies":{"wrangler":"^4.165.0"},"license":"MIT","name":"dreamterms","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev --local","test":"node test/run-tests.mjs"},"type":"module","version":"0.1.0"}
