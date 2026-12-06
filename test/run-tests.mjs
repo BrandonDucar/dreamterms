@@ -42,6 +42,80 @@ await check('canonicalize drops undefined like JSON.stringify', () => {
   assert.equal(core.canonicalize([1, undefined, 3]), '[1,null,3]');
 });
 
+// --- P7: one canonical JSON (dreamnet.canonical-json.v1) ---------------------
+await check('P7: canonical JSON version is pinned', () => {
+  assert.equal(core.CANONICAL_JSON_VERSION, 'dreamnet.canonical-json.v1');
+});
+
+await check('P7: pinned test vector, both lines', () => {
+  assert.equal(core.canonicalize({ b: 1, a: { d: 4, c: 3 } }), '{"a":{"c":3,"d":4},"b":1}');
+  assert.equal(
+    core.canonicalize({ z: [1, undefined, { b: 2, a: 1 }], a: undefined, n: 1.5, s: 'x' }),
+    '{"n":1.5,"s":"x","z":[1,null,{"a":1,"b":2}]}',
+  );
+});
+
+await check('P7: legacy chain (pre-unification fixture) still verifies', async () => {
+  const { readFileSync } = await import('node:fs');
+  const fixture = JSON.parse(readFileSync(new URL('./legacy-chain.fixture.json', import.meta.url), 'utf8'));
+  assert.equal(fixture.service, 'dreamterms');
+  const checks = await core.verifyChain(fixture.chain);
+  assert.ok(checks.every((c) => c.ok), JSON.stringify(checks.filter((c) => !c.ok)));
+});
+
+// FNV-1a (spec §1: offset basis 2166136261, prime 16777619) — test-only helper
+// for building a synthetic legacy receipt. The envelope code never computes it.
+function fnv1a(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return 'fnv1a-' + (h >>> 0).toString(16).padStart(8, '0');
+}
+
+await check('P7: re-hash envelope carries a legacy FNV-1a receipt forward', async () => {
+  const legacyBytes = JSON.stringify({ input: { title: 'old deal' }, output: { id: 'old-1' } });
+  const source = {
+    originalReceiptDigest: fnv1a(legacyBytes),
+    originalReceiptHashAlgorithm: 'FNV-1a',
+    originalReceiptLocation: 'cas:legacy/old-1',
+    originalReceiptBytes: legacyBytes,
+    originalInput: { title: 'old deal' },
+    originalOutput: { id: 'old-1' },
+    migrationNote: 'FNV-1a → SHA-256 unification (test migration, 2026-12-06)',
+  };
+  const { envelope, detail } = await core.createRehashEnvelope({
+    source,
+    parentDigest: null,
+    priorReceiptHash: null,
+    actor: { id: 'dreamterms', role: 'service' },
+    artifactType: 'DREAMTERMS_NEGOTIATION',
+    host: 'test',
+  });
+  assert.equal(envelope.receiptType, 'fnv1a-rehash');
+  assert.equal(detail.originalReceiptDigest, source.originalReceiptDigest, 'original digest recorded verbatim');
+  const checks = await core.verifyRehashEnvelope(envelope, source);
+  assert.ok(checks.every((c) => c.ok), JSON.stringify(checks.filter((c) => !c.ok)));
+  // The envelope never validates the FNV-1a digest: a wrong FNV-1a string
+  // still verifies (verbatim recording only — the SHA-256 fields are the evidence).
+  const wrongFnv = { ...source, originalReceiptDigest: 'fnv1a-deadbeef' };
+  const { envelope: env2 } = await core.createRehashEnvelope({
+    source: wrongFnv,
+    parentDigest: null,
+    priorReceiptHash: null,
+    actor: { id: 'dreamterms', role: 'service' },
+    artifactType: 'DREAMTERMS_NEGOTIATION',
+    host: 'test',
+  });
+  const checks2 = await core.verifyRehashEnvelope(env2, wrongFnv);
+  assert.ok(checks2.every((c) => c.ok), 'wrong FNV-1a digest must still verify — it is recorded, never validated');
+  // But tampered source BYTES must fail: the SHA-256 re-hash is the evidence.
+  const tampered = { ...source, originalReceiptBytes: legacyBytes + ' ' };
+  const checks3 = await core.verifyRehashEnvelope(envelope, tampered);
+  assert.ok(checks3.some((c) => !c.ok), 'tampered source bytes must fail the re-hash check');
+});
+
 // --- sha256 -----------------------------------------------------------------
 await check('sha256 known vector', async () => {
   assert.equal(await core.sha256Hex('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
@@ -161,6 +235,13 @@ await check('public view never contains position contents', () => {
 });
 
 // --- mastery -----------------------------------------------------------------
+await check('handoff receipt type verifies as a chain genesis', async () => {
+  const e = await makeEnv({ receiptType: 'negotiation.handoff_received', input: { introId: 'i1' }, output: { introId: 'i1', status: 'received' } });
+  const checks = await core.verifyEnvelope(e);
+  assert.ok(checks.every((c) => c.ok), JSON.stringify(checks));
+  assert.equal(e.receiptVersion, 'dreamterms.receipt.v1');
+});
+
 await check('mastery: all correct passes 8/8', () => {
   const answers = mastery.SCENARIOS.map((s) => ({ scenarioId: s.id, answer: s.correct }));
   const out = mastery.gradeEvaluation(answers);

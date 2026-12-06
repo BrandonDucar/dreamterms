@@ -10,6 +10,20 @@ id = "a09236282fba4a45bb6ea3ae5ea24201"
 # Secrets (never in this file, never in code):
 #   TWILIO_CALLER_KEY — bearer token for the verity-twilio-caller worker.
 #   Set with: wrangler secret put TWILIO_CALLER_KEY < ~/workspace/dreamnet/twilio-caller/.caller-key
+#   INBOUND_API_KEY — Leg F: shared inbound bearer secret (same value on all
+#   three services). Set with: wrangler secret put INBOUND_API_KEY
 # NOTE: never add a [vars] section here — `wrangler deploy` syncs [vars] from
 # this file and DELETES remote vars not present locally (this wiped a Twilio
 # SID once). Dashboard values belong in Secrets.
+
+# Leg E (P1): Durable Object single writer — one DO per record key.
+# The DO class is src/single-writer.ts (SingleWriter). DO NOT DEPLOY from
+# this branch — the merge leg deploys the combined branch; the migration
+# below creates the SQLite-backed class on deploy.
+[[durable_objects.bindings]]
+name = "SINGLE_WRITER"
+class_name = "SingleWriter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SingleWriter"]

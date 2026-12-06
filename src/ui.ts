@@ -25,6 +25,7 @@ small{color:#555}
 <body>
 <h1>DreamTerms <small>v0.1</small></h1>
 <p>Boardy finds the person; DreamTerms finds the deal. Two-sided negotiation with a receipted chain: private positions, deterministic overlap, proposal loop, signed term sheet.</p>
+<p><label>Operator API key (INBOUND_API_KEY — required for mastery evals, creates, positions, proposals, confirms and voice calls; kept in this tab's session storage only, never sent anywhere else) <input id="apiKey" type="password" placeholder="paste once per session"></label></p>
 <p>Mastery: <span id="level" class="badge untrained">untrained</span> <span id="levelDetail"></span></p>
 
 <h2>1. Mastery — pass the eval before acting on a real deal</h2>
@@ -95,8 +96,16 @@ small{color:#555}
 
 <script>
 const $ = id => document.getElementById(id);
+function apiKey() {
+  const v = ($('apiKey') && $('apiKey').value) || sessionStorage.getItem('dt-api-key') || '';
+  if (v) sessionStorage.setItem('dt-api-key', v);
+  return v;
+}
 async function api(path, method, body) {
-  const r = await fetch(path, { method: method || 'GET', headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const headers = { 'content-type': 'application/json' };
+  const k = apiKey();
+  if (k) headers['Authorization'] = 'Bearer ' + k;
+  const r = await fetch(path, { method: method || 'GET', headers, body: body ? JSON.stringify(body) : undefined });
   const t = await r.text();
   try { return { status: r.status, data: JSON.parse(t) }; } catch { return { status: r.status, data: t }; }
 }
@@ -188,6 +197,7 @@ async function voiceCall() {
   const { data } = await api('/voice/call', 'POST', { to: $('callTo').value, message: $('callMsg').value, negotiationId: $('negId').value });
   show('callOut', data);
 }
+if ($('apiKey')) $('apiKey').value = sessionStorage.getItem('dt-api-key') || '';
 loadMastery();
 </script>
 </body>
