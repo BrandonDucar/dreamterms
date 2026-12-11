@@ -257,6 +257,37 @@ export class SingleWriter {
         return Response.json({ ok: true, allowed: true, reason: 'within caps', introsToday: nextDay, agentLifetime: nextAgent });
       }
 
+      if (request.method === 'POST' && url.pathname === '/list-add') {
+        const body = (await request.json().catch(() => ({}))) as { key?: string; item?: string };
+        if (!body.key || !body.item) {
+          return Response.json({ ok: false, error: 'key and item are required' }, { status: 400 });
+        }
+        const row = this.recordRow(body.key);
+        let raw = row?.value === undefined || row?.value === null ? null : String(row.value);
+        if (raw === null && this.kv) {
+          raw = await this.kv.get(body.key);
+        }
+        const fresh = this.recordRow(body.key);
+        const authoritativeRaw = fresh?.value !== undefined && fresh?.value !== null ? String(fresh.value) : raw;
+        const list = authoritativeRaw ? (JSON.parse(authoritativeRaw) as string[]) : [];
+        const added = !list.includes(body.item);
+        const nextList = added ? [...list, body.item] : list;
+        const nextRaw = JSON.stringify(nextList);
+        this.ctx.storage.sql.exec(
+          'INSERT INTO records (key, value, lease, expires_ms) VALUES (?, ?, NULL, NULL) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+          body.key,
+          nextRaw,
+        );
+        if (this.kv) {
+          try {
+            await this.kv.put(body.key, nextRaw);
+          } catch (e) {
+            console.error('single-writer: list KV write-through failed (DO state is authoritative)', body.key, e);
+          }
+        }
+        return Response.json({ ok: true, added, ids: nextList });
+      }
+
       return Response.json({ ok: false, error: 'unknown single-writer route' }, { status: 404 });
     } catch (e) {
       return Response.json({ ok: false, error: e instanceof Error ? e.message : 'single-writer error' }, { status: 500 });
@@ -418,4 +449,30 @@ export async function counterCheckIncr(
     introsToday: data.introsToday as number,
     agentLifetime: data.agentLifetime as number,
   };
+}
+
+/**
+ * Atomically append an idempotent string ID into a JSON array record under DO SQLite.
+ * Eliminates 423 lock-retry drops during burst creates (fixing the 8/13 KV index drop).
+ */
+export async function listAddRecord(env: WriterEnv, key: string, item: string): Promise<boolean> {
+  if (!key || !item) return false;
+  if (!env.SINGLE_WRITER) {
+    degradedWarn();
+    const kv = kvOf(env);
+    if (!kv) return false;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const raw = await kv.get(key);
+      const ids = raw ? (JSON.parse(raw) as string[]) : [];
+      if (ids.includes(item)) return true;
+      if ((await kv.get(key)) === raw) {
+        await kv.put(key, JSON.stringify([...ids, item]));
+        return true;
+      }
+    }
+    return false;
+  }
+  const stub = stubFor(env, key);
+  const { status, data } = await rpc(stub, '/list-add', { key, item });
+  return status === 200 && data.ok === true;
 }

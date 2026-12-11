@@ -11,21 +11,33 @@
 //   side's yes is lost while both calls return 200 (audit §3).
 // No network, no secrets. Protected routes use a test-only bearer key.
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { strict as assert } from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serviceDir = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(__dirname, '..');
-const ESBUILD = '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild';
-const BUNDLE = '/tmp/dt-single-writer-test.mjs';
+const binName = process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild';
+const ESBUILD =
+  process.env.ESBUILD ||
+  [
+    path.join(serviceDir, 'node_modules', '.bin', binName),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules', 'wrangler', 'node_modules', '.bin', binName) : '',
+    '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild',
+  ].find((p) => p && fs.existsSync(p)) ||
+  'esbuild';
+const tmpDir = os.tmpdir();
+const BUNDLE = path.join(tmpDir, 'dt-single-writer-test.mjs');
+const MASTERY_BUNDLE = path.join(tmpDir, 'dt-mastery-bundle.mjs');
 const LAG_MS = 2000;
 const TEST_KEY = 'test-key-123';
 
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/index.ts --format=esm --outfile=${BUNDLE}`, { stdio: 'pipe' });
-const mod = await import(BUNDLE);
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'index.ts'), '--format=esm', `--outfile=${BUNDLE}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
+const mod = await import(pathToFileURL(BUNDLE).href);
 const worker = mod.default;
 const { SingleWriter } = mod;
 const HAS_DO = typeof SingleWriter === 'function';
@@ -155,9 +167,9 @@ async function check(name, fn) {
 async function passMastery(env) {
   // Grade via the worker's own scenarios: the correct answer index is not
   // public, so answer from the bundled mastery module (test-only import).
-  const bundle = '/tmp/dt-mastery-bundle.mjs';
-  execSync(`${ESBUILD} --bundle ${serviceDir}/src/mastery.ts --format=esm --outfile=${bundle}`, { stdio: 'pipe' });
-  const mastery = await import(bundle);
+  const bundle = MASTERY_BUNDLE;
+  execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'mastery.ts'), '--format=esm', `--outfile=${bundle}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
+  const mastery = await import(pathToFileURL(bundle).href);
   const answers = mastery.SCENARIOS.map((s) => ({ scenarioId: s.id, answer: s.correct }));
   const ev = await call(env, '/mastery/evaluate', { method: 'POST', body: { answers } });
   assert.equal(ev.status, 200, JSON.stringify(ev.body));
@@ -264,8 +276,7 @@ await check('P1: rapid sequential writes lose none (positions/propose/accept/con
 
 await check('P1: concurrent mastery evaluations lose no attempts', async () => {
   const env = makeEnv();
-  const bundle = '/tmp/dt-mastery-bundle.mjs';
-  const mastery = await import(bundle);
+  const mastery = await import(pathToFileURL(MASTERY_BUNDLE).href);
   const answers = mastery.SCENARIOS.map((s) => ({ scenarioId: s.id, answer: s.correct }));
   const results = await Promise.all([
     call(env, '/mastery/evaluate', { method: 'POST', body: { answers } }),
@@ -293,6 +304,68 @@ await check('P1: concurrent creates both land in the index', async () => {
   assert.ok(ids.includes(c1.body.id), `first create dropped from index: ${JSON.stringify(ids)}`);
   assert.ok(ids.includes(c2.body.id), `second create dropped from index: ${JSON.stringify(ids)}`);
 });
+
+if (HAS_DO) {
+  await check('P1: 15 concurrent creates all land in index without indexWarning (13/13+ fixed)', async () => {
+    const env = makeEnv();
+    await passMastery(env);
+    const created = await Promise.all(
+      Array.from({ length: 15 }, (_, i) =>
+        call(env, '/negotiations', { method: 'POST', body: { title: `burst deal ${i}`, partyA: { name: `A${i}` }, partyB: { name: `B${i}` } } }),
+      ),
+    );
+    for (const c of created) {
+      assert.equal(c.status, 201, JSON.stringify(c.body));
+      assert.equal(c.body.indexWarning, undefined, `unexpected indexWarning: ${c.body.indexWarning}`);
+    }
+    const list = await call(env, '/negotiations');
+    const ids = list.body.negotiations.map((n) => n.id);
+    assert.equal(ids.length, 15, `expected 15/15 in index, got ${ids.length}`);
+    for (const c of created) {
+      assert.ok(ids.includes(c.body.id), `missing id ${c.body.id} from GET /negotiations`);
+    }
+  });
+
+  await check('P1: 13 concurrent handoffs all land in /handoffs index without drops + /list-add rejects missing fields', async () => {
+    const env = makeEnv();
+    const handoffs = await Promise.all(
+      Array.from({ length: 13 }, (_, i) =>
+        call(env, '/handoff', {
+          method: 'POST',
+          body: {
+            product: 'dreamconnect',
+            handoffVersion: 'dreamconnect.handoff.v1',
+            target: 'dreamterms',
+            introId: `burst-intro-${i}`,
+            introHeadDigest: 'a'.repeat(64),
+            agent: { id: `ag-${i}`, name: `Agent ${i}`, offers: ['receipts'], priceMin: 100, priceModel: 'fixed' },
+            user: { id: `us-${i}`, name: `User ${i}`, needKeywords: ['receipts'], budgetMin: 100, budgetMax: 500 },
+            scores: { preFilter: 0.9, judgeAgent: 85, judgeUser: 85 },
+          },
+        }),
+      ),
+    );
+    for (const h of handoffs) {
+      assert.equal(h.status, 200, JSON.stringify(h.body));
+      assert.equal(h.body.indexWarning, undefined, `unexpected handoff indexWarning: ${h.body.indexWarning}`);
+    }
+    await sleep(LAG_MS + 200);
+    const list = await call(env, '/handoffs');
+    assert.equal(list.status, 200);
+    const ids = list.body.handoffs.map((x) => x.introId);
+    assert.equal(ids.length, 13, `expected 13/13 handoffs in index, got ${ids.length}`);
+    for (let i = 0; i < 13; i++) {
+      assert.ok(ids.includes(`burst-intro-${i}`), `missing burst-intro-${i} from GET /handoffs`);
+    }
+    const stub = env.SINGLE_WRITER.get(env.SINGLE_WRITER.idFromName('neg:list-neg'));
+    const badListAdd = await stub.fetch('https://single-writer/list-add', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ key: 'index:test', item: '' }),
+    });
+    assert.equal(badListAdd.status, 400);
+  });
+}
 
 if (HAS_DO) {
   await check('P1: DO lock — second holder gets 423, then succeeds after release', async () => {

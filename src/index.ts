@@ -43,6 +43,7 @@ import {
   SingleWriter,
   acquireRecord,
   commitRecord,
+  listAddRecord,
   readRecord,
   releaseRecord,
 } from './single-writer';
@@ -569,27 +570,14 @@ export default {
         const record: HandoffRecord = { introId: payload.introId, target: 'dreamterms', payload, receiptDigest: e.envelopeDigest, receivedAt };
         await env.KV.put(handoffKey(payload.introId), JSON.stringify(record));
         await env.KV.put(HANDOFF_HEAD_KEY, e.envelopeDigest);
-        // Guarded index append (same RMW hazard as the negotiations index).
-        let indexSaved = false;
-        for (let attempt = 0; attempt < 3 && !indexSaved; attempt++) {
-          const raw = await env.KV.get(HANDOFF_INDEX_KEY);
-          const ids = raw ? (JSON.parse(raw) as string[]) : [];
-          if (ids.includes(payload.introId)) {
-            indexSaved = true;
-            break;
-          }
-          if ((await env.KV.get(HANDOFF_INDEX_KEY)) === raw) {
-            await env.KV.put(HANDOFF_INDEX_KEY, JSON.stringify([...ids, payload.introId]));
-            indexSaved = true;
-          }
-        }
+        const indexSaved = await listAddRecord(env, HANDOFF_INDEX_KEY, payload.introId);
         return json(
-          { ok: true, service: 'dreamterms', introId: payload.introId, receiptDigest: e.envelopeDigest, receivedAt, ...(indexSaved ? {} : { indexWarning: 'handoff recorded but the index update conflicted after 3 attempts; it is reachable by direct introId' }) },
+          { ok: true, service: 'dreamterms', introId: payload.introId, receiptDigest: e.envelopeDigest, receivedAt, ...(indexSaved ? {} : { indexWarning: 'handoff recorded but the index update failed; reachable by direct introId' }) },
           200,
         );
       }
       if (method === 'GET' && path === '/handoffs') {
-        const raw = await env.KV.get(HANDOFF_INDEX_KEY);
+        const raw = (await readRecord(env, HANDOFF_INDEX_KEY)) ?? (await env.KV.get(HANDOFF_INDEX_KEY));
         const ids = raw ? (JSON.parse(raw) as string[]) : [];
         const list: { introId: string; receiptDigest: string; receivedAt: string }[] = [];
         for (const id of ids) {
@@ -828,31 +816,10 @@ export default {
         } else {
           await putState(env, state);
         }
-        // Guarded index append: the index is an RMW list — two concurrent
-        // creates reading the same index used to drop one id from the list.
-        // The state key itself is safe (brand-new random id, no prior state).
-        // Leg E (P1): the index append runs under the single-writer lease
-        // for the index key; guardSaveIndex stays as defense-in-depth.
-        let indexSaved = false;
-        for (let attempt = 0; attempt < 3 && !indexSaved; attempt++) {
-          const lock = await acquireRecord(env, INDEX_KEY);
-          if (!lock) continue;
-          try {
-            const seedRaw = lock.value ?? (await env.KV.get(INDEX_KEY));
-            const ids = seedRaw ? (JSON.parse(seedRaw) as string[]) : [];
-            if (ids.includes(id)) {
-              indexSaved = true;
-              break;
-            }
-            const commit = (raw: string) => commitRecord(env, lock.stub, INDEX_KEY, lock.lease, raw);
-            const g = await guardSaveIndex(env, [...ids, id], seedRaw, commit);
-            if (g.status === 'saved' || g.status === 'already') indexSaved = true;
-          } finally {
-            await releaseRecord(env, lock.stub, INDEX_KEY, lock.lease);
-          }
-        }
+        // Leg E (P1): atomic DO SQLite list append prevents index drops during burst creates (8/13 -> 13/13).
+        const indexSaved = await listAddRecord(env, INDEX_KEY, id);
         return json(
-          { ok: true, id, optInReceipt: e.envelopeDigest, negotiation: publicNegotiationView(state), ...(indexSaved ? {} : { indexWarning: 'negotiation created but the index update conflicted after 3 attempts; it is reachable by direct id and will appear in the list on the next create' }) },
+          { ok: true, id, optInReceipt: e.envelopeDigest, negotiation: publicNegotiationView(state), ...(indexSaved ? {} : { indexWarning: 'negotiation created but the index update failed; reachable by direct id' }) },
           201,
         );
       }

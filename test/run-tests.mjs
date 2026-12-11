@@ -1,20 +1,33 @@
 // DreamTerms v0.1 — node tests (pure core + mastery).
 // Bundles src/core.ts and src/mastery.ts with esbuild, then asserts.
 // Run: npm test
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { strict as assert } from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serviceDir = path.resolve(__dirname, '..');
-const ESBUILD = '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild';
+const binName = process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild';
+const ESBUILD =
+  process.env.ESBUILD ||
+  [
+    path.join(serviceDir, 'node_modules', '.bin', binName),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules', 'wrangler', 'node_modules', '.bin', binName) : '',
+    '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild',
+  ].find((p) => p && fs.existsSync(p)) ||
+  'esbuild';
+const tmpDir = os.tmpdir();
+const coreOut = path.join(tmpDir, 'dt-core-test.mjs');
+const masteryOut = path.join(tmpDir, 'dt-mastery-test.mjs');
 
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/core.ts --format=esm --outfile=/tmp/dt-core-test.mjs`, { stdio: 'pipe' });
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/mastery.ts --format=esm --outfile=/tmp/dt-mastery-test.mjs`, { stdio: 'pipe' });
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'core.ts'), '--format=esm', `--outfile=${coreOut}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'mastery.ts'), '--format=esm', `--outfile=${masteryOut}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
 
-const core = await import('/tmp/dt-core-test.mjs');
-const mastery = await import('/tmp/dt-mastery-test.mjs');
+const core = await import(pathToFileURL(coreOut).href);
+const mastery = await import(pathToFileURL(masteryOut).href);
 
 let passed = 0;
 let failed = 0;

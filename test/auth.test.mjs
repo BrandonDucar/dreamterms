@@ -3,21 +3,34 @@
 // Bundles src/index.ts with esbuild and drives the real Worker fetch
 // handler against an in-memory KV shim. No network, no secrets: fetch to
 // the Twilio caller worker is stubbed.
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serviceDir = path.resolve(__dirname, '..');
-const ESBUILD = '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild';
+const binName = process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild';
+const ESBUILD =
+  process.env.ESBUILD ||
+  [
+    path.join(serviceDir, 'node_modules', '.bin', binName),
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules', 'wrangler', 'node_modules', '.bin', binName) : '',
+    '/home/hatch/workspace/dreamnet/cf-unused/node_modules/.bin/esbuild',
+  ].find((p) => p && fs.existsSync(p)) ||
+  'esbuild';
+const tmpDir = os.tmpdir();
+const workerOut = path.join(tmpDir, 'dt-auth-worker.mjs');
+const masteryOut = path.join(tmpDir, 'dt-auth-mastery.mjs');
 
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/index.ts --format=esm --outfile=/tmp/dt-auth-worker.mjs`, { stdio: 'pipe' });
-execSync(`${ESBUILD} --bundle ${serviceDir}/src/mastery.ts --format=esm --outfile=/tmp/dt-auth-mastery.mjs`, { stdio: 'pipe' });
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'index.ts'), '--format=esm', `--outfile=${workerOut}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
+execFileSync(ESBUILD, ['--bundle', path.join(serviceDir, 'src', 'mastery.ts'), '--format=esm', `--outfile=${masteryOut}`], { stdio: 'pipe', shell: process.platform === 'win32' && ESBUILD.endsWith('.cmd') });
 
-const worker = (await import('/tmp/dt-auth-worker.mjs')).default;
-const mastery = await import('/tmp/dt-auth-mastery.mjs');
+const worker = (await import(pathToFileURL(workerOut).href)).default;
+const mastery = await import(pathToFileURL(masteryOut).href);
 
 class FakeKV {
   constructor() {
@@ -281,4 +294,30 @@ test('health and public reads stay public', async () => {
   assert.equal(h.body.authConfigured, true);
   const list = await call(env, '/negotiations', { auth: false, ip: IP(8) });
   assert.equal(list.status, 200);
+});
+
+test('NEGATIVE: handoff rejects wrong target/version, stays idempotent on replay, and 409s on moved headDigest', async () => {
+  const env = makeEnv();
+  const base = {
+    product: 'dreamconnect',
+    handoffVersion: 'dreamconnect.handoff.v1',
+    target: 'dreamterms',
+    introId: 'test-intro-neg-001',
+    introHeadDigest: 'a'.repeat(64),
+    agent: { id: 'a1', name: 'Test Agent', offers: ['websites'] },
+    user: { id: 'u1', name: 'Test User', needKeywords: ['website'] },
+    scores: { preFilter: 0.9, judgeAgent: 85, judgeUser: 88 },
+  };
+  const badTarget = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: { ...base, target: 'dreamclose' } });
+  assert.equal(badTarget.status, 400);
+  const badVer = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: { ...base, handoffVersion: 'bad.v0' } });
+  assert.equal(badVer.status, 400);
+
+  const first = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: base });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const dup = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: base });
+  assert.equal(dup.status, 200);
+  assert.equal(dup.body.duplicate, true);
+  const moved = await call(env, '/handoff', { method: 'POST', ip: IP(10), body: { ...base, introHeadDigest: 'b'.repeat(64) } });
+  assert.equal(moved.status, 409);
 });
