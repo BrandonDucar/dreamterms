@@ -67,6 +67,7 @@ export type ReceiptType =
   | 'negotiation.mastery'
   | 'negotiation.voice_call'
   | 'negotiation.handoff_received'
+  | 'negotiation.close_handoff'
   | 'fnv1a-rehash';
 
 export interface Envelope {
@@ -435,6 +436,14 @@ export interface ProposalRecord {
   acceptances: ('a' | 'b')[];
 }
 
+export interface CloseHandoffReceipt {
+  closeId: string;
+  introId: string;
+  remoteReceiptDigest: string | null;
+  receiptDigest: string;
+  handedOffAt: string;
+}
+
 export interface NegotiationState {
   id: string;
   title: string;
@@ -453,6 +462,7 @@ export interface NegotiationState {
   termSheetDigest: string | null;
   termSheetProposal: string | null;
   confirmations: { a: boolean; b: boolean };
+  closeHandoff?: CloseHandoffReceipt | null;
 }
 
 // Proposals whose recorded position versions are older than the current
@@ -492,6 +502,7 @@ export function publicNegotiationView(state: NegotiationState): Record<string, u
     zopaDigest: state.zopaDigest,
     termSheetDigest: state.termSheetDigest,
     confirmations: state.confirmations,
+    ...(state.closeHandoff ? { closeHandoff: state.closeHandoff } : {}),
     envelopeCount: state.envelopes.length,
   };
 }

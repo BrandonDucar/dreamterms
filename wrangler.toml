@@ -27,3 +27,9 @@ class_name = "SingleWriter"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["SingleWriter"]
+
+# Optional Service Binding to DreamClose for auto-handoff on finalized/mastered
+# agreements (zero Cloudflare Error 1042 — calls sibling Worker directly):
+[[services]]
+binding = "DREAMCLOSE_SERVICE"
+service = "dreamclose"

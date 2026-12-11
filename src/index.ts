@@ -38,6 +38,7 @@ import {
   inboundGatherTwiml,
 } from './twilio';
 import { authCheck, rateLimited, validateTwilioWebhook, type RateKind } from './auth';
+import { dispatchDreamCloseHandoff, type DreamCloseHandoffOutcome } from './close-handoff';
 import { UI_HTML } from './ui';
 import {
   SingleWriter,
@@ -62,6 +63,9 @@ export interface Env {
   // in degraded KV-guard mode (see single-writer.ts); production ALWAYS
   // has it (wrangler.toml declares the binding).
   SINGLE_WRITER?: DurableObjectNamespace;
+  // Optional Cloudflare Service Binding to DreamClose for auto-handoff on
+  // finalized/mastered agreements (zero Cloudflare Error 1042).
+  DREAMCLOSE_SERVICE?: Fetcher;
 }
 
 const SERVICE_ACTOR = { id: 'dreamterms', role: 'service' };
@@ -518,7 +522,7 @@ export default {
       const isNegMutation =
         seg[0] === 'negotiations' &&
         !!seg[1] &&
-        ((method === 'POST' && (seg[2] === 'positions' || seg[2] === 'proposals' || seg[2] === 'confirm')) ||
+        ((method === 'POST' && (seg[2] === 'positions' || seg[2] === 'proposals' || seg[2] === 'confirm' || seg[2] === 'handoff-close')) ||
           (method === 'GET' && (seg[2] === 'zopa' || seg[2] === 'term-sheet')));
       // Merge leg (Dec 6): the DreamConnect handoff receiver writes state
       // (arrival record + receipt chain head) — it is a protected route.
@@ -538,7 +542,14 @@ export default {
         return new Response(UI_HTML, { headers: { 'content-type': 'text/html' } });
       }
       if (method === 'GET' && path === '/health') {
-        return json({ ok: true, service: 'dreamterms', version: '0.1', receiptVersion: RECEIPT_VERSION, authConfigured: Boolean(env.INBOUND_API_KEY) });
+        return json({
+          ok: true,
+          service: 'dreamterms',
+          version: '0.1',
+          receiptVersion: RECEIPT_VERSION,
+          authConfigured: Boolean(env.INBOUND_API_KEY),
+          dreamcloseServiceConfigured: Boolean(env.DREAMCLOSE_SERVICE),
+        });
       }
 
       // --- Handoff receiver (DreamConnect -> DreamTerms) --------------------
@@ -1067,7 +1078,124 @@ export default {
               state,
               parentDigest,
               envlp: e,
-              buildResponse: async () => json({ ok: true, confirmations: state.confirmations, status: state.status, confirmationDigest: e.envelopeDigest }),
+              buildResponse: async (finalState) => {
+                // Only after accepted Terms state is durably committed, attempt optional
+                // DREAMCLOSE_SERVICE handoff. Any handoff failure stays isolated and
+                // NEVER corrupts or reverts the committed agreed Terms state.
+                let closeHandoff: DreamCloseHandoffOutcome | undefined;
+                if (finalState.status === 'agreed' && env.DREAMCLOSE_SERVICE && !finalState.closeHandoff) {
+                  const masteryRecord = await getMastery(env);
+                  closeHandoff = await dispatchDreamCloseHandoff({
+                    service: env.DREAMCLOSE_SERVICE,
+                    inboundApiKey: env.INBOUND_API_KEY,
+                    masteryPassed: masteryRecord.passedAt !== null,
+                    state: finalState,
+                  });
+                  if (closeHandoff.handedOff && closeHandoff.closeId && closeHandoff.introId) {
+                    const handoffResult = closeHandoff;
+                    // Record handoff receipt in a separate mutation so a lock/save hiccup
+                    // can never undo the committed confirmation above.
+                    try {
+                      await mutateNegotiation(env, id, host, async (s, h) => {
+                        if (s.closeHandoff) {
+                          return { done: json({ ok: true }) };
+                        }
+                        const pDigest = s.headDigest;
+                        const he = await appendEnvelope(
+                          env,
+                          s,
+                          h,
+                          'negotiation.close_handoff',
+                          { introId: handoffResult.introId, termSheetDigest: s.termSheetDigest, target: 'dreamclose' },
+                          { closeId: handoffResult.closeId, remoteReceiptDigest: handoffResult.remoteReceiptDigest ?? null },
+                        );
+                        s.closeHandoff = {
+                          closeId: handoffResult.closeId!,
+                          introId: handoffResult.introId!,
+                          remoteReceiptDigest: handoffResult.remoteReceiptDigest ?? null,
+                          receiptDigest: he.envelopeDigest,
+                          handedOffAt: he.timestamp,
+                        };
+                        return {
+                          state: s,
+                          parentDigest: pDigest,
+                          envlp: he,
+                          buildResponse: async () => json({ ok: true }),
+                        };
+                      });
+                    } catch {
+                      // Accepted Terms state and remote closeId remain intact.
+                    }
+                  }
+                }
+                return json({
+                  ok: true,
+                  confirmations: finalState.confirmations,
+                  status: finalState.status,
+                  confirmationDigest: e.envelopeDigest,
+                  ...(closeHandoff ? { closeHandoff } : {}),
+                });
+              },
+            };
+          });
+        }
+
+        if (method === 'POST' && seg[2] === 'handoff-close') {
+          if (state.status !== 'agreed' || !state.termSheetDigest) {
+            return err('agreement-not-finalized: both sides must confirm the term sheet first', 409);
+          }
+          if (state.closeHandoff) {
+            return json({ ok: true, duplicate: true, closeHandoff: state.closeHandoff });
+          }
+          if (!env.DREAMCLOSE_SERVICE) {
+            return err('dreamclose-service-not-configured', 503, { termsStatePreserved: true });
+          }
+          const masteryRecord = await getMastery(env);
+          const handoff = await dispatchDreamCloseHandoff({
+            service: env.DREAMCLOSE_SERVICE,
+            inboundApiKey: env.INBOUND_API_KEY,
+            masteryPassed: masteryRecord.passedAt !== null,
+            state,
+          });
+          if (!handoff.handedOff || !handoff.closeId || !handoff.introId) {
+            const failStatus =
+              handoff.error === 'mastery-required'
+                ? 409
+                : handoff.error === 'inbound-api-key-missing'
+                  ? 503
+                  : 502;
+            return err(handoff.error ?? 'dreamclose-handoff-failed', failStatus, {
+              detail: handoff.detail,
+              closeHandoff: handoff,
+              termsStatePreserved: true,
+            });
+          }
+          return mutateNegotiation(env, id, host, async (s, h) => {
+            if (s.closeHandoff) {
+              return { done: json({ ok: true, duplicate: true, closeHandoff: s.closeHandoff }) };
+            }
+            const pDigest = s.headDigest;
+            const he = await appendEnvelope(
+              env,
+              s,
+              h,
+              'negotiation.close_handoff',
+              { introId: handoff.introId, termSheetDigest: s.termSheetDigest, target: 'dreamclose' },
+              { closeId: handoff.closeId, remoteReceiptDigest: handoff.remoteReceiptDigest ?? null },
+            );
+            s.closeHandoff = {
+              closeId: handoff.closeId!,
+              introId: handoff.introId!,
+              remoteReceiptDigest: handoff.remoteReceiptDigest ?? null,
+              receiptDigest: he.envelopeDigest,
+              handedOffAt: he.timestamp,
+            };
+            return {
+              state: s,
+              parentDigest: pDigest,
+              envlp: he,
+              buildResponse: async () =>
+                json({ ok: true, closeHandoff: s.closeHandoff, receiptDigest: he.envelopeDigest, handoffOutcome: handoff }),
             };
           });
         }
